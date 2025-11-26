@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Resource Rover - Inventory Management</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load html5-qrcode library for camera scanning -->
+    <script src="https://unpkg.com/html5-qrcode@2.3.9/dist/html5-qrcode.min.js"></script>
+    <!-- Font Awesome for professional icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+    <style>
+        /* Custom styles from original files for professional, high-contrast design */
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap');
+        body { font-family: 'Inter', sans-serif; background-color: #f8fafc; }
+        /* Color Palette: Navy (Primary) and Teal (Accent) */
+        .bg-rover-navy { background-color: #1e293b; }
+        .text-rover-teal { color: #14b8a6; }
+        .bg-rover-teal { background-color: #14b8a6; }
+        .form-focus:focus {
+          border-color: #14b8aa;
+          box-shadow: 0 0 0 3px rgba(20, 184, 166, 0.4);
+        }
+        .sidebar-item:hover {
+            background-color: #293a52;
+        }
+        .stat-card {
+            transition: transform 0.2s;
+        }
+        .stat-card:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+        }
+    </style>
+</head>
+<body class="min-h-screen flex antialiased">
+
+    <!-- Main Content Area -->
+    <div id="app" class="flex flex-1 flex-col">
+        <!-- Loading Screen -->
+        <div id="loading-screen" class="absolute inset-0 bg-white z-50 flex flex-col items-center justify-center">
+            <i class="fas fa-sync fa-spin text-rover-teal text-6xl mb-4"></i>
+            <p class="text-xl font-semibold text-gray-700">Initializing Resource Rover...</p>
+        </div>
+
+        <!-- The actual application content will be rendered here after authentication -->
+    </div>
+
+    <!-- The QR Code Modal -->
+    <div id="qr-modal" class="fixed inset-0 bg-gray-900 bg-opacity-75 hidden items-center justify-center z-50">
+        <div class="bg-white p-6 rounded-xl shadow-2xl w-full max-w-lg mx-4">
+            <div class="flex justify-between items-center mb-4">
+                <h3 class="text-2xl font-bold text-rover-navy"><i class="fas fa-qrcode mr-2"></i> Scan Asset Code</h3>
+                <button onclick="closeQRModal()" class="text-gray-400 hover:text-gray-600">
+                    <i class="fas fa-times text-xl"></i>
+                </button>
+            </div>
+            <div id="reader" class="w-full aspect-video border border-gray-300 rounded-lg"></div>
+            <p id="qr-status" class="mt-4 text-center text-sm font-medium text-gray-600">Camera initializing...</p>
+            <div id="qr-result-box" class="mt-4 p-4 border rounded-lg hidden">
+                <p class="font-bold text-lg text-rover-navy">Scanned Code: <span id="scanned-code" class="text-rover-teal font-mono"></span></p>
+                <div id="asset-info" class="mt-2 text-gray-700"></div>
+                <button onclick="checkOutAssetFromScan()" id="checkout-button" class="mt-4 w-full bg-rover-teal text-white py-2 rounded-lg font-semibold hover:bg-teal-600 transition hidden">Check Out to Myself</button>
+                <button onclick="checkInAssetFromScan()" id="checkin-button" class="mt-4 w-full bg-red-500 text-white py-2 rounded-lg font-semibold hover:bg-red-600 transition hidden">Check In Asset</button>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Custom Message Modal (Replacing alert()) -->
+    <div id="message-modal" class="fixed inset-0 bg-gray-900 bg-opacity-75 hidden items-center justify-center z-50">
+        <div class="bg-white p-6 rounded-xl shadow-2xl w-full max-w-sm mx-4 transform transition-all">
+            <h3 id="modal-title" class="text-xl font-bold text-rover-navy mb-3"></h3>
+            <p id="modal-content" class="text-gray-700 mb-4"></p>
+            <button onclick="closeMessageModal()" class="w-full bg-rover-teal text-white py-2 rounded-lg font-semibold hover:bg-teal-600 transition">Close</button>
+        </div>
+    </div>
+
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot, collection, query, where, writeBatch } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // Set Firestore log level for debugging
+        setLogLevel('Debug');
+        
+        // --- GLOBAL VARIABLES (FROM CANVAS ENVIRONMENT) ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app, db, auth;
+        let userId = null;
+        let userData = { fullName: 'Guest User', role: 'student' };
+        let currentView = 'dashboard';
+        let html5QrCode = null;
+
+        // --- UTILITY FUNCTIONS ---
+
+        /**
+         * Custom modal function to replace window.alert().
+         */
+        function showMessage(title, content) {
+            document.getElementById('modal-title').textContent = title;
+            document.getElementById('modal-content').innerHTML = content;
+            document.getElementById('message-modal').classList.remove('hidden');
+            document.getElementById('message-modal').classList.add('flex');
+        }
+
+        function closeMessageModal() {
+            document.getElementById('message-modal').classList.remove('flex');
+            document.getElementById('message-modal').classList.add('hidden');
+        }
+
+        window.closeMessageModal = closeMessageModal; // Expose to window
+
+        // --- FIREBASE INITIALIZATION AND AUTHENTICATION ---
+
+        async function initFirebase() {
+            if (!firebaseConfig) {
+                console.error("Firebase config is missing.");
+                document.getElementById('loading-screen').innerHTML = '<p class="text-red-500 text-xl">Configuration Error: Firebase settings are missing.</p>';
+                return;
+            }
+
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            // Initial authentication check
+            try {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    // Fallback to anonymous sign-in if no custom token is provided
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error("Firebase Auth Sign-in failed:", error);
+                document.getElementById('loading-screen').innerHTML = '<p class="text-red-500 text-xl">Authentication Error. Check console for details.</p>';
+                return;
+            }
+
+            // Listen for auth state changes
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    userId = user.uid;
+                    // Check and retrieve user profile (Simulating register/login flow)
+                    await checkAndSetUserProfile(user.uid);
+                    renderApp(); // Render the main application UI
+                } else {
+                    userId = null;
+                    document.getElementById('loading-screen').innerHTML = '<p class="text-red-500 text-xl">User not authenticated.</p>';
+                }
+            });
+        }
+
+        async function checkAndSetUserProfile(uid) {
+            // Private data path for user metadata
+            const userDocRef = doc(db, 'artifacts', appId, 'users', uid, 'profile', 'data');
+            const userSnap = await getDoc(userDocRef);
+
+            if (userSnap.exists()) {
+                userData = userSnap.data();
+                console.log("User profile loaded:", userData);
+            } else {
+                // If user doesn't exist, create a basic profile (Simulating registration)
+                userData = {
+                    fullName: `User_${uid.substring(0, 8)}`,
+                    role: 'student', // Default role
+                    userId: uid,
+                    createdAt: new Date().toISOString()
+                };
+                try {
+                    await setDoc(userDocRef, userData);
+                    console.log("New basic user profile created.");
+                } catch (e) {
+                    console.error("Error creating user profile:", e);
+                }
+            }
+        }
+
+        // --- DATA FETCHING & STATE MANAGEMENT ---
+
+        let assets = [];
+        let stats = { totalAssets: 0, availableAssets: 0, inUseAssets: 0, reservedAssets: 0 };
+
+        /**
+         * Sets up real-time listeners for all public data.
+         */
+        function setupDataListeners() {
+            if (!db || !userId) return;
+
+            // 1. Assets Listener (Public Collection)
+            const assetsCollectionRef = collection(db, 'artifacts', appId, 'public', 'data', 'assets');
+            onSnapshot(assetsCollectionRef, (snapshot) => {
+                assets = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                updateDashboardStats();
+                renderInventoryList();
+            }, (error) => {
+                console.error("Error listening to assets:", error);
+            });
+            
+            // 2. Initial Data Seeding (Categories and Sample Assets)
+            seedInitialData();
+        }
+
+        async function seedInitialData() {
+            const categoriesRef = collection(db, 'artifacts', appId, 'public', 'data', 'categories');
+            const assetsRef = collection(db, 'artifacts', appId, 'public', 'data', 'assets');
+            
+            // Check if categories exist
+            const categoriesSnap = await getDoc(doc(categoriesRef, 'HDMI')); // Check a known category
+            if (!categoriesSnap.exists()) {
+                const batch = writeBatch(db);
+
+                // Categories (from database_schema.sql)
+                const categories = [
+                    { id: 'HDMI', category_name: 'HDMI Cables' },
+                    { id: 'REMOTE', category_name: 'Remote Controls' },
+                    { id: 'PROJECTOR', category_name: 'Projectors' },
+                    { id: 'LAPTOP', category_name: 'Laptops' }
+                ];
+
+                categories.forEach(cat => {
+                    batch.set(doc(categoriesRef, cat.id), cat);
+                });
+
+                // Sample Assets (from database_schema.sql - simplified structure)
+                const sampleAssets = [
+                    { asset_code: 'HDMI001', asset_name: 'HDMI Cable 6ft', category_code: 'HDMI', current_holder_id: null, current_holder_name: null, current_location: 'Tech Closet A', status: 'Available' },
+                    { asset_code: 'REM001', asset_name: 'Projector Remote', category_code: 'REMOTE', current_holder_id: null, current_holder_name: null, current_location: 'Conference Room 1', status: 'Available' },
+                    { asset_code: 'PROJ001', asset_name: 'Epson Projector', category_code: 'PROJECTOR', current_holder_id: 'sample_id_123', current_holder_name: 'Jane Doe', current_location: 'Main Hall', status: 'In Use' },
+                    { asset_code: 'LAPTOP001', asset_name: 'Dell Latitude', category_code: 'LAPTOP', current_holder_id: null, current_holder_name: null, current_location: 'IT Office', status: 'Reserved' }
+                ];
+
+                sampleAssets.forEach(asset => {
+                    batch.set(doc(assetsRef, asset.asset_code), { ...asset, last_status_change: Date.now() });
+                });
+
+                try {
+                    await batch.commit();
+                    console.log("Initial data seeded successfully.");
+                } catch (e) {
+                    console.error("Error seeding initial data:", e);
+                }
+            }
+        }
+
+
+        function updateDashboardStats() {
+            stats.totalAssets = assets.length;
+            stats.availableAssets = assets.filter(a => a.status === 'Available').length;
+            stats.inUseAssets = assets.filter(a => a.status === 'In Use').length;
+            stats.reservedAssets = assets.filter(a => a.status === 'Reserved').length;
+            
+            if (document.getElementById('stat-total')) {
+                document.getElementById('stat-total').textContent = stats.totalAssets;
+                document.getElementById('stat-available').textContent = stats.availableAssets;
+                document.getElementById('stat-inuse').textContent = stats.inUseAssets;
+                document.getElementById('stat-reserved').textContent = stats.reservedAssets;
+            }
+        }
+        
+        // --- QR CODE SCANNER LOGIC ---
+        
+        function openQRModal() {
+            document.getElementById('qr-modal').classList.remove('hidden');
+            document.getElementById('qr-modal').classList.add('flex');
+            document.getElementById('qr-result-box').classList.add('hidden');
+
+            const config = { fps: 10, qrbox: { width: 250, height: 250 } };
+            html5QrCode = new Html5Qrcode("reader");
+
+            html5QrCode.start(
+                { facingMode: "environment" },
+                config,
+                (decodedText, decodedResult) => {
+                    handleQRScanSuccess(decodedText);
+                    html5QrCode.stop().catch(err => console.error("Error stopping QR scanner:", err));
+                },
+                (errorMessage) => {
+                    // Update status on failure
+                    document.getElementById('qr-status').textContent = 'Scanning for QR code...';
+                }
+            ).catch((err) => {
+                document.getElementById('qr-status').textContent = 'Error: No camera found or permission denied.';
+                console.error("QR Scanner Startup Error:", err);
+            });
+            document.getElementById('qr-status').textContent = 'Camera starting... Please grant permissions.';
+        }
+
+        function closeQRModal() {
+            if (html5QrCode && html5QrCode.isScanning) {
+                html5QrCode.stop().catch(err => console.error("Error stopping QR scanner:", err));
+            }
+            document.getElementById('qr-modal').classList.remove('flex');
+            document.getElementById('qr-modal').classList.add('hidden');
+        }
+
+        async function handleQRScanSuccess(assetCode) {
+            document.getElementById('qr-status').textContent = `Scanned successfully! Code: ${assetCode}`;
+            document.getElementById('scanned-code').textContent = assetCode;
+            document.getElementById('qr-result-box').classList.remove('hidden');
+            
+            const asset = assets.find(a => a.asset_code === assetCode);
+            const infoBox = document.getElementById('asset-info');
+            const checkoutBtn = document.getElementById('checkout-button');
+            const checkinBtn = document.getElementById('checkin-button');
+            
+            checkoutBtn.classList.add('hidden');
+            checkinBtn.classList.add('hidden');
+            
+            if (!asset) {
+                infoBox.innerHTML = '<p class="text-red-500 font-semibold">Asset not found in inventory.</p>';
+            } else {
+                // Asset found, display details
+                infoBox.innerHTML = `
+                    <p><strong>Name:</strong> ${asset.asset_name}</p>
+                    <p><strong>Category:</strong> ${asset.category_code}</p>
+                    <p><strong>Status:</strong> <span class="font-bold text-${asset.status === 'Available' ? 'green' : (asset.status === 'In Use' ? 'red' : 'yellow')}-500">${asset.status}</span></p>
+                    ${asset.status !== 'Available' ? `<p><strong>Holder:</strong> ${asset.current_holder_name || 'N/A'}</p>` : ''}
+                    <p><strong>Location:</strong> ${asset.current_location}</p>
+                `;
+                
+                // Set button state
+                if (asset.status === 'Available' || asset.status === 'Reserved') {
+                    checkoutBtn.textContent = asset.status === 'Reserved' ? 'Check Out (Override Reserved)' : 'Check Out to Myself';
+                    checkoutBtn.onclick = () => handleAssetAction(asset.id, 'CHECK_OUT');
+                    checkoutBtn.classList.remove('hidden');
+                } else if (asset.status === 'In Use' && asset.current_holder_id === userId) {
+                    checkinBtn.onclick = () => handleAssetAction(asset.id, 'CHECK_IN');
+                    checkinBtn.classList.remove('hidden');
+                } else if (asset.status === 'In Use') {
+                     checkinBtn.textContent = 'Check In Asset (Admin Override)';
+                     checkinBtn.onclick = () => handleAssetAction(asset.id, 'CHECK_IN');
+                     checkinBtn.classList.remove('hidden');
+                }
+            }
+        }
+        
+        // Expose to window for inline calls
+        window.openQRModal = openQRModal; 
+        window.closeQRModal = closeQRModal;
+        window.handleQRScanSuccess = handleQRScanSuccess;
+
+
+        /**
+         * Core logic for Check-out and Check-in actions.
+         */
+        async function handleAssetAction(assetId, actionType, purpose = 'General Use') {
+            const assetRef = doc(db, 'artifacts', appId, 'public', 'data', 'assets', assetId);
+            const asset = assets.find(a => a.id === assetId);
+
+            if (!asset) {
+                showMessage('Error', 'Asset not found in the current inventory list.');
+                return;
+            }
+
+            const isCheckOut = actionType === 'CHECK_OUT';
+            let newStatus, newHolderId, newHolderName, message;
+
+            if (isCheckOut) {
+                if (asset.status === 'In Use' && asset.current_holder_id !== userId) {
+                    // Prevent checkout if already in use by another person
+                    showMessage('Action Denied', `This asset is currently **${asset.status}** by **${asset.current_holder_name}**. You cannot check it out.`);
+                    return;
+                }
+                newStatus = 'In Use';
+                newHolderId = userId;
+                newHolderName = userData.fullName;
+                message = `Asset **${asset.asset_code}** checked out successfully!`;
+            } else { // CHECK_IN
+                if (asset.status === 'Available') {
+                    showMessage('Action Denied', `Asset **${asset.asset_code}** is already **Available**.`);
+                    return;
+                }
+                newStatus = 'Available';
+                newHolderId = null;
+                newHolderName = null;
+                message = `Asset **${asset.asset_code}** checked in successfully!`;
+            }
+            
+            document.getElementById('loading-screen').classList.remove('hidden');
+
+            try {
+                await updateDoc(assetRef, {
+                    status: newStatus,
+                    current_holder_id: newHolderId,
+                    current_holder_name: newHolderName,
+                    current_location: isCheckOut ? purpose : asset.current_location, // Update location to purpose on checkout
+                    last_status_change: Date.now()
+                });
+                
+                // Close QR modal if open
+                if (document.getElementById('qr-modal').classList.contains('flex')) {
+                    closeQRModal();
+                }
+
+                showMessage(isCheckOut ? 'Check Out Success' : 'Check In Success', message);
+
+            } catch (error) {
+                console.error("Error updating asset status:", error);
+                showMessage('Update Failed', `Could not update asset status. Details: ${error.message}`);
+            } finally {
+                document.getElementById('loading-screen').classList.add('hidden');
+            }
+        }
+
+        // Expose to window for inline calls
+        window.handleAssetAction = handleAssetAction;
+
+        // --- RENDERING FUNCTIONS ---
+
+        function renderSidebar() {
+            return `
+                <!-- Sidebar -->
+                <div class="w-64 bg-rover-navy text-white flex flex-col p-4 shadow-xl">
+                    <div class="flex items-center mb-10 mt-2">
+                        <i class="fas fa-satellite-dish text-rover-teal text-3xl mr-3"></i>
+                        <h1 class="text-2xl font-extrabold tracking-wider">Resource Rover</h1>
+                    </div>
+                    <nav class="flex-1">
+                        <button onclick="navigate('dashboard')" class="sidebar-item w-full flex items-center p-3 rounded-lg font-semibold transition ${currentView === 'dashboard' ? 'bg-rover-teal' : ''}">
+                            <i class="fas fa-tachometer-alt mr-3"></i> Dashboard
+                        </button>
+                        <button onclick="navigate('inventory')" class="sidebar-item w-full flex items-center p-3 rounded-lg font-semibold transition mt-2 ${currentView === 'inventory' ? 'bg-rover-teal' : ''}">
+                            <i class="fas fa-box-open mr-3"></i> Inventory
+                        </button>
+                        <button onclick="openQRModal()" class="sidebar-item w-full flex items-center p-3 rounded-lg font-semibold transition mt-2 bg-purple-600 hover:bg-purple-700">
+                            <i class="fas fa-qrcode mr-3"></i> Scan Asset
+                        </button>
+                    </nav>
+                    <div class="mt-auto pt-4 border-t border-gray-700">
+                         <div class="text-sm text-gray-400 mb-1">Authenticated User:</div>
+                        <div class="font-medium text-white break-all">${userData.fullName} (${userData.role})</div>
+                         <div class="text-xs text-gray-500 break-all">ID: ${userId}</div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderDashboard() {
+            return `
+                <div class="p-8 w-full">
+                    <h2 class="text-4xl font-bold text-rover-navy mb-8">Central Dashboard</h2>
+                    
+                    <!-- Statistics Grid -->
+                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-10">
+                        <!-- Total Assets -->
+                        <div class="stat-card bg-white p-6 rounded-xl shadow-lg border-l-4 border-rover-navy">
+                            <p class="text-sm font-medium text-gray-500">Total Assets</p>
+                            <div class="flex items-end justify-between mt-1">
+                                <span id="stat-total" class="text-4xl font-extrabold text-rover-navy">${stats.totalAssets}</span>
+                                <i class="fas fa-cubes text-3xl text-rover-navy opacity-50"></i>
+                            </div>
+                        </div>
+                        <!-- Available Assets -->
+                        <div class="stat-card bg-white p-6 rounded-xl shadow-lg border-l-4 border-green-500">
+                            <p class="text-sm font-medium text-gray-500">Available</p>
+                            <div class="flex items-end justify-between mt-1">
+                                <span id="stat-available" class="text-4xl font-extrabold text-green-600">${stats.availableAssets}</span>
+                                <i class="fas fa-check-circle text-3xl text-green-500 opacity-50"></i>
+                            </div>
+                        </div>
+                        <!-- In Use Assets -->
+                        <div class="stat-card bg-white p-6 rounded-xl shadow-lg border-l-4 border-red-500">
+                            <p class="text-sm font-medium text-gray-500">In Use</p>
+                            <div class="flex items-end justify-between mt-1">
+                                <span id="stat-inuse" class="text-4xl font-extrabold text-red-600">${stats.inUseAssets}</span>
+                                <i class="fas fa-hand-holding text-3xl text-red-500 opacity-50"></i>
+                            </div>
+                        </div>
+                        <!-- Reserved Assets -->
+                        <div class="stat-card bg-white p-6 rounded-xl shadow-lg border-l-4 border-yellow-500">
+                            <p class="text-sm font-medium text-gray-500">Reserved</p>
+                            <div class="flex items-end justify-between mt-1">
+                                <span id="stat-reserved" class="text-4xl font-extrabold text-yellow-600">${stats.reservedAssets}</span>
+                                <i class="fas fa-clock text-3xl text-yellow-500 opacity-50"></i>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <h3 class="text-2xl font-semibold text-rover-navy mb-4">Latest Inventory Snapshot</h3>
+                    <div id="dashboard-inventory-list">
+                        ${renderInventoryTable(assets.slice(0, 5))}
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderInventoryTable(data) {
+             const tableRows = data.map(asset => {
+                let statusClass, actionButton;
+
+                if (asset.status === 'Available') {
+                    statusClass = 'bg-green-100 text-green-800';
+                    actionButton = `<button onclick="handleAssetAction('${asset.id}', 'CHECK_OUT')" class="bg-rover-teal text-white px-3 py-1 text-sm rounded-lg hover:bg-teal-600 transition">Check Out</button>`;
+                } else if (asset.status === 'In Use' && asset.current_holder_id === userId) {
+                    statusClass = 'bg-red-100 text-red-800';
+                    actionButton = `<button onclick="handleAssetAction('${asset.id}', 'CHECK_IN')" class="bg-red-500 text-white px-3 py-1 text-sm rounded-lg hover:bg-red-600 transition">Check In</button>`;
+                } else if (asset.status === 'In Use') {
+                    statusClass = 'bg-red-100 text-red-800';
+                    actionButton = `<button onclick="handleAssetAction('${asset.id}', 'CHECK_IN')" class="bg-gray-400 text-white px-3 py-1 text-sm rounded-lg cursor-not-allowed" disabled>In Use by ${asset.current_holder_name}</button>`;
+                } else { // Reserved
+                    statusClass = 'bg-yellow-100 text-yellow-800';
+                    actionButton = `<button onclick="handleAssetAction('${asset.id}', 'CHECK_OUT')" class="bg-yellow-600 text-white px-3 py-1 text-sm rounded-lg hover:bg-yellow-700 transition">Check Out (Reserved)</button>`;
+                }
+
+                return `
+                    <tr class="border-b hover:bg-gray-50">
+                        <td class="p-4 font-mono text-xs text-rover-navy">${asset.asset_code}</td>
+                        <td class="p-4 font-medium text-gray-900">${asset.asset_name}</td>
+                        <td class="p-4 text-gray-500">${asset.category_code}</td>
+                        <td class="p-4">
+                            <span class="px-3 py-1 text-xs font-semibold rounded-full ${statusClass}">${asset.status}</span>
+                        </td>
+                        <td class="p-4 text-gray-700">${asset.current_holder_name || 'N/A'}</td>
+                        <td class="p-4 text-sm text-gray-500">${asset.current_location || 'N/A'}</td>
+                        <td class="p-4 whitespace-nowrap">${actionButton}</td>
+                    </tr>
+                `;
+            }).join('');
+
+            if (data.length === 0) {
+                 return '<p class="text-gray-500 text-center py-8">No assets found in the inventory.</p>';
+            }
+
+            return `
+                <div class="bg-white rounded-xl shadow-lg overflow-x-auto">
+                    <table class="min-w-full divide-y divide-gray-200">
+                        <thead class="bg-gray-50">
+                            <tr>
+                                <th class="px-4 py-3 text-left text-xs font-bold text-gray-500 uppercase tracking-wider">Code</th>
+                                <th class="px-4 py-3 text-left text-xs font-bold text-gray-500 uppercase tracking-wider">Name</th>
+                                <th class="px-4 py-3 text-left text-xs font-bold text-gray-500 uppercase tracking-wider">Category</th>
+                                <th class="px-4 py-3 text-left text-xs font-bold text-gray-500 uppercase tracking-wider">Status</th>
+                                <th class="px-4 py-3 text-left text-xs font-bold text-gray-500 uppercase tracking-wider">Current Holder</th>
+                                <th class="px-4 py-3 text-left text-xs font-bold text-gray-500 uppercase tracking-wider">Location</th>
+                                <th class="px-4 py-3 text-left text-xs font-bold text-gray-500 uppercase tracking-wider">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody class="bg-white divide-y divide-gray-200">
+                            ${tableRows}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        }
+
+        function renderInventoryView() {
+            return `
+                <div class="p-8 w-full">
+                    <h2 class="text-4xl font-bold text-rover-navy mb-6">Full Inventory List</h2>
+                    <p class="text-gray-600 mb-6">Manage all ${assets.length} items in the database. Data updates in real-time.</p>
+                    <div id="full-inventory-list">
+                        ${renderInventoryTable(assets)}
+                    </div>
+                </div>
+            `;
+        }
+        
+        function navigate(viewName) {
+            currentView = viewName;
+            renderApp();
+        }
+
+        window.navigate = navigate; // Expose to window
+
+        function renderApp() {
+            const appEl = document.getElementById('app');
+            appEl.innerHTML = renderSidebar();
+            
+            let contentHTML = '';
+            if (currentView === 'dashboard') {
+                contentHTML = renderDashboard();
+            } else if (currentView === 'inventory') {
+                contentHTML = renderInventoryView();
+            }
+            
+            // Append content area
+            appEl.innerHTML += `<main class="flex-1 overflow-y-auto">${contentHTML}</main>`;
+            
+            // Hide loading screen once application is rendered
+            document.getElementById('loading-screen').classList.add('hidden');
+        }
+
+        // --- INITIALIZATION ---
+        window.onload = () => {
+             initFirebase().then(() => {
+                if (userId) {
+                    setupDataListeners();
+                    // Initial render happens inside onAuthStateChanged -> checkAndSetUserProfile -> renderApp
+                }
+             });
+        };
+        
+        // Expose helper functions for global use if needed (e.g. for QR scan buttons)
+        window.checkOutAssetFromScan = () => {
+            const assetCode = document.getElementById('scanned-code').textContent;
+            const asset = assets.find(a => a.asset_code === assetCode);
+            if (asset) handleAssetAction(asset.id, 'CHECK_OUT');
+        };
+
+        window.checkInAssetFromScan = () => {
+            const assetCode = document.getElementById('scanned-code').textContent;
+            const asset = assets.find(a => a.asset_code === assetCode);
+            if (asset) handleAssetAction(asset.id, 'CHECK_IN');
+        };
+
+    </script>
+</body>
+</html>
